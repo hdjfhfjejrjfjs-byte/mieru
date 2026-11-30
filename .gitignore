@@ -38,3 +38,6 @@ __pycache__/
 # code coverage
 /coverage.out
 /coverage.html
+
+/target/
+Cargo.lock
