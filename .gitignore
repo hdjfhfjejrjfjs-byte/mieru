@@ -41,3 +41,10 @@ __pycache__/
 
 /target/
 Cargo.lock
+
+# Standardized OS & build hygiene
+.DS_Store
+._*
+/archive/
+*.swp
+.idea/
