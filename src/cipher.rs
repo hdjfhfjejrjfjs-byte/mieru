@@ -34,7 +34,7 @@ pub fn current_unix_secs() -> i64 {
     (current_unix_nanos() / 1_000_000_000) as i64
 }
 
-/// Computes `SHA256(password || [0x00] || username)`.
+/// Computes `SHA256(password || [0x00] || username)` without mutating caller buffers.
 pub fn hash_password(password: &[u8], username: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(password);
@@ -199,6 +199,8 @@ impl BlockCipher {
         self.state.lock().ctx.user_name = user_name;
     }
 
+    /// Sets the `NoncePattern` associated with the cipher block.
+    /// The caller needs to make sure the `NoncePattern` is valid.
     pub fn set_nonce_pattern(&self, pattern: Option<NoncePattern>) {
         self.state.lock().nonce_pattern = pattern;
     }
@@ -541,5 +543,30 @@ impl ServerUserRegistry {
         Err(MieruError::Crypto(
             "unable to decrypt metadata from registered users".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_password_does_not_modify_shared_backing_slice() {
+        let backing = b"secret-passwordSENTINEL".to_vec();
+        let raw_pw = &backing[..15];
+        let digest = hash_password(raw_pw, "alice");
+        assert_eq!(&backing[15..], b"SENTINEL");
+
+        let expected: [u8; 32] = Sha256::digest(b"secret-password\x00alice").into();
+        assert_eq!(digest, expected);
+    }
+
+    #[test]
+    fn decrypt_with_nonce_rejects_when_implicit_nonce_enabled() {
+        let cipher = BlockCipher::new([0x42; DEFAULT_KEY_LEN], false);
+        let err = cipher
+            .decrypt_with_nonce(&[0u8; DEFAULT_NONCE_SIZE], &[0u8; 32])
+            .expect_err("implicit-nonce cipher must reject decrypt_with_nonce");
+        assert!(err.to_string().contains("decrypt_with_nonce"));
     }
 }
