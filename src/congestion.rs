@@ -10,7 +10,6 @@ struct RttInner {
     smoothed_rtt: Option<Duration>,
     rtt_var: Duration,
     max_ack_delay: Duration,
-    rto_multiplier: f64,
 }
 
 /// EWMA RTT / RTO estimator (`pkg/congestion.RTTStats`).
@@ -19,13 +18,12 @@ pub struct RttStats {
 }
 
 impl RttStats {
-    pub fn new(max_ack_delay: Duration, rto_multiplier: f64) -> Self {
+    pub fn new(max_ack_delay: Duration) -> Self {
         Self {
             inner: Mutex::new(RttInner {
                 smoothed_rtt: None,
                 rtt_var: INITIAL_RTT / 2,
                 max_ack_delay,
-                rto_multiplier,
             }),
         }
     }
@@ -35,20 +33,15 @@ impl RttStats {
             return;
         }
         let mut g = self.inner.lock();
-        let adjusted = if sample > g.max_ack_delay {
-            sample - g.max_ack_delay
-        } else {
-            sample
-        };
         match g.smoothed_rtt {
             None => {
-                g.smoothed_rtt = Some(adjusted);
-                g.rtt_var = adjusted / 2;
+                g.smoothed_rtt = Some(sample);
+                g.rtt_var = sample / 2;
             }
             Some(srtt) => {
-                let diff = srtt.abs_diff(adjusted);
+                let diff = srtt.abs_diff(sample);
                 g.rtt_var = (g.rtt_var * 3 + diff) / 4;
-                g.smoothed_rtt = Some((srtt * 7 + adjusted) / 8);
+                g.smoothed_rtt = Some((srtt * 7 + sample) / 8);
             }
         }
     }
@@ -60,9 +53,8 @@ impl RttStats {
     pub fn rto(&self) -> Duration {
         let g = self.inner.lock();
         let srtt = g.smoothed_rtt.unwrap_or(INITIAL_RTT);
-        let base = srtt + (g.rtt_var * 4).max(g.max_ack_delay);
-        let scaled = Duration::from_secs_f64(base.as_secs_f64() * g.rto_multiplier);
-        scaled.clamp(MIN_RTO, MAX_RTO)
+        let base = srtt + g.rtt_var * 4 + g.max_ack_delay;
+        base.clamp(MIN_RTO, MAX_RTO)
     }
 }
 

@@ -226,4 +226,150 @@ mod tests {
         client.close();
         server.close();
     }
+
+    #[test]
+    fn test_packet_tx_timeout_backoff_and_karns_rtt() {
+        use std::time::Duration;
+        use crate::congestion::RttStats;
+        use crate::session::{MAX_BACKOFF_DURATION, packet_tx_timeout};
+
+        let rtt = RttStats::new(Duration::from_millis(1));
+        rtt.update_rtt(Duration::from_millis(200));
+        let want_base_rto = Duration::from_millis(200)
+            + Duration::from_millis(100) * 4
+            + Duration::from_millis(1);
+        assert_eq!(rtt.rto(), want_base_rto);
+
+        let base = Duration::from_millis(400);
+        assert_eq!(packet_tx_timeout(base, 1), Duration::from_millis(400));
+        assert_eq!(packet_tx_timeout(base, 2), Duration::from_millis(600));
+        assert_eq!(packet_tx_timeout(base, 3), Duration::from_millis(900));
+        assert_eq!(packet_tx_timeout(base, 4), Duration::from_millis(1350));
+        assert_eq!(packet_tx_timeout(Duration::from_secs(2), 4), MAX_BACKOFF_DURATION);
+        assert_eq!(packet_tx_timeout(Duration::from_secs(2), 200), MAX_BACKOFF_DURATION);
+    }
+
+    #[tokio::test]
+    async fn test_packet_sequence_aware_and_quota_exhausted_remote_close() {
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use crate::metadata::{DataAckStruct, Metadata, ProtocolType, Segment, SessionStruct, StatusCode};
+        use crate::session::{Session, SessionStream, UnderlaySink};
+
+        struct DummyPacketSink;
+
+        #[async_trait::async_trait]
+        impl UnderlaySink for DummyPacketSink {
+            fn transport_protocol(&self) -> TransportProtocol {
+                TransportProtocol::Packet
+            }
+            fn local_addr(&self) -> Option<SocketAddr> {
+                None
+            }
+            fn remote_addr(&self) -> Option<SocketAddr> {
+                Some("127.0.0.1:9000".parse().unwrap())
+            }
+            async fn write_segment(
+                &self,
+                _seg: &mut Segment,
+                _remote_addr: Option<SocketAddr>,
+            ) -> Result<(), MieruError> {
+                Ok(())
+            }
+        }
+
+        let make_data_seg = |seq: u32, payload: &[u8]| Segment {
+            metadata: Metadata::DataAck(DataAckStruct {
+                protocol: ProtocolType::DataServerToClient,
+                low_entropy_mode: 0,
+                timestamp: 0,
+                session_id: 1,
+                seq,
+                un_ack_seq: 0,
+                window_size: 64,
+                fragment: 0,
+                prefix_len: 0,
+                payload_len: payload.len() as u16,
+                suffix_len: 0,
+                low_entropy_mask: 0,
+                extracted_payload_len: 0,
+                low_entropy_mask_rotation: 0,
+            }),
+            payload: payload.to_vec(),
+            transport: TransportProtocol::Packet,
+            ack_count: 0,
+            tx_count: 0,
+            tx_time_us: 0,
+            tx_timeout: Duration::ZERO,
+            block: None,
+            auth_user: None,
+            remote_addr: None,
+        };
+
+        // 1. Out-of-order close (seq=2 while seq=1 is missing) enters Pending, then resolves cleanly to EOF when seq=1 arrives
+        let (sess, rx) = Session::new(1, true, 1400, TransportProtocol::Packet, None, None);
+        sess.attach(Arc::new(DummyPacketSink), None, rx);
+        assert!(sess.deliver_segment(make_data_seg(0, b"alpha")).await);
+        let close_req = Segment {
+            metadata: Metadata::Session(SessionStruct {
+                protocol: ProtocolType::CloseSessionRequest,
+                timestamp: 0,
+                session_id: 1,
+                seq: 2,
+                status_code: StatusCode::Ok as u8,
+                payload_len: 0,
+                suffix_len: 0,
+            }),
+            payload: Vec::new(),
+            transport: TransportProtocol::Packet,
+            ack_count: 0,
+            tx_count: 0,
+            tx_time_us: 0,
+            tx_timeout: Duration::ZERO,
+            block: None,
+            auth_user: None,
+            remote_addr: None,
+        };
+        assert!(sess.deliver_segment(close_req).await);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(sess.is_remote_close_pending());
+        assert!(sess.deliver_segment(make_data_seg(1, b"beta")).await);
+        let mut stream = SessionStream::new(sess);
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.expect("clean EOF after gap filled");
+        assert_eq!(out, b"alphabeta");
+
+        // 2. QuotaExhausted close finishes immediately with EOF even if earlier seqs were skipped
+        let (sess_q, rx_q) = Session::new(2, true, 1400, TransportProtocol::Packet, None, None);
+        sess_q.attach(Arc::new(DummyPacketSink), None, rx_q);
+        assert!(sess_q.deliver_segment(make_data_seg(0, b"alpha")).await);
+        let quota_close = Segment {
+            metadata: Metadata::Session(SessionStruct {
+                protocol: ProtocolType::CloseSessionRequest,
+                timestamp: 0,
+                session_id: 2,
+                seq: 3,
+                status_code: StatusCode::QuotaExhausted as u8,
+                payload_len: 0,
+                suffix_len: 0,
+            }),
+            payload: Vec::new(),
+            transport: TransportProtocol::Packet,
+            ack_count: 0,
+            tx_count: 0,
+            tx_time_us: 0,
+            tx_timeout: Duration::ZERO,
+            block: None,
+            auth_user: None,
+            remote_addr: None,
+        };
+        assert!(sess_q.deliver_segment(quota_close).await);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!sess_q.is_remote_close_pending());
+        let mut stream_q = SessionStream::new(sess_q);
+        let mut out_q = Vec::new();
+        stream_q.read_to_end(&mut out_q).await.expect("clean EOF on quota exhausted");
+        assert_eq!(out_q, b"alpha");
+    }
 }

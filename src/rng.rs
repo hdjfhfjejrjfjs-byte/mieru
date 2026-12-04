@@ -74,7 +74,7 @@ pub fn pdep(x: u64, mut mask: u64) -> u64 {
     let mut result = 0u64;
     let mut src_bit = 1u64;
     while mask != 0 {
-        let mask_bit = mask & mask.wrapping_neg();
+        let mask_bit = mask.isolate_lowest_one();
         if (x & src_bit) != 0 {
             result |= mask_bit;
         }
@@ -91,7 +91,7 @@ pub fn pext(x: u64, mut mask: u64) -> u64 {
     let mut result = 0u64;
     let mut dst_bit = 1u64;
     while mask != 0 {
-        let mask_bit = mask & mask.wrapping_neg();
+        let mask_bit = mask.isolate_lowest_one();
         if (x & mask_bit) != 0 {
             result |= dst_bit;
         }

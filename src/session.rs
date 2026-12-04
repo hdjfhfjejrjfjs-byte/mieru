@@ -31,15 +31,28 @@ pub const SEND_QUEUE_CAPACITY: usize = 1024;
 const MIN_WINDOW_SIZE: u32 = 16;
 const MAX_WINDOW_SIZE: u32 = SEGMENT_TREE_CAPACITY as u32;
 const PACKET_ACK_DELAY: Duration = Duration::from_millis(1);
-const RETRANSMISSION_CHECK_DELAY_US: i64 = 10_000;
 const SESSION_HEARTBEAT_INTERVAL_US: i64 = 5_000_000;
 const SESSION_HEARTBEAT_JITTER_MS: i64 = 1000;
 const EARLY_RETRANSMISSION: u8 = 3;
 const EARLY_RETRANSMISSION_LIMIT: u8 = 1;
 const TX_COUNT_LIMIT: u8 = 20;
-const CLOSE_REQUEST_TX_LIMIT: u8 = 5;
+const CLOSE_REQUEST_TX_LIMIT: u8 = 3;
+const CLOSE_DATA_TX_LIMIT: u8 = 3;
+const CLOSE_DRAIN_STALL_TIMEOUT_US: i64 = 3_000_000;
+const MIN_REMOTE_CLOSE_GRACE_PERIOD_US: i64 = 100_000;
+const DEFAULT_REMOTE_CLOSE_GRACE_PERIOD_US: i64 = 500_000;
+const MAX_REMOTE_CLOSE_GRACE_PERIOD_US: i64 = 1_000_000;
 const TX_TIMEOUT_BACKOFF: f64 = 1.5;
-const MAX_BACKOFF_DURATION: Duration = Duration::from_secs(10);
+pub const MAX_BACKOFF_DURATION: Duration = Duration::from_secs(5);
+
+pub fn packet_tx_timeout(rto: Duration, tx_count: u8) -> Duration {
+    let exponent = i32::from(tx_count).saturating_sub(1).max(0);
+    let backoff_secs = rto.as_secs_f64() * TX_TIMEOUT_BACKOFF.powi(exponent);
+    if !backoff_secs.is_finite() || backoff_secs >= MAX_BACKOFF_DURATION.as_secs_f64() {
+        return MAX_BACKOFF_DURATION;
+    }
+    Duration::from_secs_f64(backoff_secs)
+}
 
 fn now_unix_micros() -> i64 {
     (current_unix_nanos() / 1_000) as i64
@@ -78,6 +91,24 @@ impl SessionState {
             1 => Self::Attached,
             2 => Self::Established,
             _ => Self::Closed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum RemoteCloseState {
+    None = 0,
+    Pending = 1,
+    Done = 2,
+}
+
+impl RemoteCloseState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::None,
+            1 => Self::Pending,
+            _ => Self::Done,
         }
     }
 }
@@ -121,7 +152,13 @@ pub struct Session {
 
     state: AtomicU8,
     client_use_low_entropy: AtomicBool,
+    closing: AtomicBool,
     close_request_sent: AtomicBool,
+    last_close_progress_us: AtomicI64,
+    remote_close_state: AtomicU8,
+    remote_close_seq: AtomicU32,
+    remote_close_status: AtomicU8,
+    remote_close_deadline_us: AtomicI64,
     next_recv: AtomicU32,
     remote_window_size: AtomicU32,
     last_rx_us: AtomicI64,
@@ -165,7 +202,13 @@ impl Session {
             traffic_pattern,
             state: AtomicU8::new(SessionState::Init as u8),
             client_use_low_entropy: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             close_request_sent: AtomicBool::new(false),
+            last_close_progress_us: AtomicI64::new(now),
+            remote_close_state: AtomicU8::new(RemoteCloseState::None as u8),
+            remote_close_seq: AtomicU32::new(0),
+            remote_close_status: AtomicU8::new(StatusCode::Ok as u8),
+            remote_close_deadline_us: AtomicI64::new(0),
             next_recv: AtomicU32::new(0),
             remote_window_size: AtomicU32::new(MIN_WINDOW_SIZE),
             last_rx_us: AtomicI64::new(now),
@@ -196,7 +239,7 @@ impl Session {
                 recv_buf: BTreeMap::new(),
                 heartbeat_jitter_us: random_heartbeat_jitter_us(),
             }),
-            rtt_stats: RttStats::new(PACKET_ACK_DELAY, TX_TIMEOUT_BACKOFF),
+            rtt_stats: RttStats::new(PACKET_ACK_DELAY),
             cubic: CubicSendAlgorithm::new(MIN_WINDOW_SIZE, MAX_WINDOW_SIZE),
             recv_tx,
             output_notify: Notify::new(),
@@ -405,6 +448,7 @@ impl Session {
                 && self.current_state() == SessionState::Attached
                 && (proto == ProtocolType::OpenSessionResponse || proto.is_data())
             {
+                self.note_close_progress();
                 self.forward_state_to(SessionState::Established);
                 self.output_notify.notify_waiters();
             }
@@ -446,14 +490,19 @@ impl Session {
                 if self.receive_window_size() == 0 {
                     return Ok(());
                 }
+                let prev_next_recv = self.next_recv.load(Ordering::Acquire);
+                let seg_seq = seg.seq();
                 {
                     let mut arq = self.arq.lock();
                     if arq.recv_buf.len() < SEGMENT_TREE_CAPACITY {
-                        arq.recv_buf.insert(seg.seq(), seg);
+                        arq.recv_buf.insert(seg_seq, seg);
                     }
                 }
                 self.move_recv_buf_to_recv_queue();
                 self.request_packet_ack();
+                if self.advance_remote_close_on_data(seg_seq, prev_next_recv).await {
+                    return Ok(());
+                }
             }
         }
 
@@ -538,6 +587,7 @@ impl Session {
 
     fn process_cumulative_ack(&self, un_ack_seq: u32, window_size: u16) {
         let now = now_unix_micros();
+        let mut ack_progress = false;
         {
             let mut arq = self.arq.lock();
             while let Some((&seq, seg)) = arq.send_buf.first_key_value() {
@@ -545,14 +595,21 @@ impl Session {
                     break;
                 }
                 if let Some(removed) = arq.send_buf.remove(&seq) {
-                    let rtt_us = (now - removed.tx_time_us).max(1) as u64;
-                    self.rtt_stats.update_rtt(Duration::from_micros(rtt_us));
+                    ack_progress = true;
+                    if removed.tx_count == 1 {
+                        let rtt_us = (now - removed.tx_time_us).max(1) as u64;
+                        self.rtt_stats.update_rtt(Duration::from_micros(rtt_us));
+                    }
                     self.cubic.on_ack();
                 }
             }
         }
-        self.remote_window_size
-            .store(u32::from(window_size), Ordering::Release);
+        let prev_window = self
+            .remote_window_size
+            .swap(u32::from(window_size), Ordering::AcqRel);
+        if ack_progress || (prev_window == 0 && window_size > 0) {
+            self.note_close_progress();
+        }
         let has_queued = !self.tx_app.lock().send_queue.is_empty();
         if has_queued {
             self.output_notify.notify_waiters();
@@ -588,8 +645,11 @@ impl Session {
     async fn handle_input_close(&self, seg: &Segment) -> Result<(), MieruError> {
         match seg.protocol() {
             ProtocolType::CloseSessionRequest => {
-                if self.transport == TransportProtocol::Packet {
-                    self.move_recv_buf_to_recv_queue();
+                if self.transport == TransportProtocol::Packet
+                    && let Metadata::Session(ss) = &seg.metadata
+                {
+                    self.on_packet_close_request(ss).await;
+                    return Ok(());
                 }
                 self.send_close_session_response().await;
                 self.finalize_close();
@@ -720,6 +780,14 @@ impl Session {
         };
         if send_buf_nonempty {
             next = next.min(self.next_retransmit_us.load(Ordering::Acquire));
+        } else if self.is_packet_close_drain_blocked() {
+            next = next.min(
+                self.last_close_progress_us.load(Ordering::Acquire) + CLOSE_DRAIN_STALL_TIMEOUT_US,
+            );
+        }
+        if self.is_remote_close_pending() && self.rx_app.lock().recv_queue.len() < SEGMENT_TREE_CAPACITY
+        {
+            next = next.min(self.remote_close_deadline_us.load(Ordering::Acquire));
         }
         if !self.is_client_packet_opening() {
             if self.ack_on_data_recv.load(Ordering::Acquire) {
@@ -740,6 +808,13 @@ impl Session {
     }
 
     async fn run_output_once_packet(&self) {
+        if self.remote_close_grace_expired() {
+            let truncated = self.next_recv.load(Ordering::Acquire)
+                < self.remote_close_target_seq(self.remote_close_seq.load(Ordering::Acquire));
+            self.finish_remote_close(truncated).await;
+            return;
+        }
+
         let mut total_tx = 0usize;
         let mut has_loss = false;
         let mut has_timeout = false;
@@ -766,10 +841,7 @@ impl Session {
                             seg.ack_count = 0;
                             seg.tx_count += 1;
                             seg.tx_time_us = now;
-                            seg.tx_timeout = Duration::from_secs_f64(
-                                rto.as_secs_f64() * TX_TIMEOUT_BACKOFF.powi(i32::from(seg.tx_count)),
-                            )
-                            .min(MAX_BACKOFF_DURATION);
+                            seg.tx_timeout = packet_tx_timeout(rto, seg.tx_count);
                             to_resend.push(seg.clone());
                             total_tx += 1;
                         }
@@ -783,6 +855,10 @@ impl Session {
                     let early = seg.ack_count >= EARLY_RETRANSMISSION
                         && seg.tx_count <= EARLY_RETRANSMISSION_LIMIT;
                     if early || now - seg.tx_time_us >= seg.tx_timeout.as_micros() as i64 {
+                        if seg.tx_count >= CLOSE_DATA_TX_LIMIT && self.is_close_drain_stalled(now) {
+                            fatal_err = Some("packet session close drain stalled".into());
+                            break;
+                        }
                         if early {
                             has_loss = true;
                         } else {
@@ -791,10 +867,7 @@ impl Session {
                         seg.ack_count = 0;
                         seg.tx_count += 1;
                         seg.tx_time_us = now;
-                        seg.tx_timeout = Duration::from_secs_f64(
-                            rto.as_secs_f64() * TX_TIMEOUT_BACKOFF.powi(i32::from(seg.tx_count)),
-                        )
-                        .min(MAX_BACKOFF_DURATION);
+                        seg.tx_timeout = packet_tx_timeout(rto, seg.tx_count);
                         if let Metadata::DataAck(das) = &mut seg.metadata {
                             das.un_ack_seq = self.next_recv.load(Ordering::Acquire);
                             das.window_size = self.receive_window_size();
@@ -871,8 +944,7 @@ impl Session {
             seg.tx_count = 1;
             seg.tx_time_us = now;
             let rto = self.rtt_stats.rto();
-            seg.tx_timeout =
-                Duration::from_secs_f64(rto.as_secs_f64() * TX_TIMEOUT_BACKOFF).min(MAX_BACKOFF_DURATION);
+            seg.tx_timeout = packet_tx_timeout(rto, seg.tx_count);
             if let Metadata::DataAck(das) = &mut seg.metadata {
                 das.un_ack_seq = self.next_recv.load(Ordering::Acquire);
                 das.window_size = self.receive_window_size();
@@ -880,10 +952,8 @@ impl Session {
             let deadline = now + seg.tx_timeout.as_micros() as i64;
             {
                 let mut arq = self.arq.lock();
-                if arq.send_buf.is_empty() {
-                    self.next_retransmit_us
-                        .store(deadline.min(now + RETRANSMISSION_CHECK_DELAY_US), Ordering::Release);
-                } else if self.next_retransmit_us.load(Ordering::Acquire) > deadline {
+                if arq.send_buf.is_empty() || self.next_retransmit_us.load(Ordering::Acquire) > deadline
+                {
                     self.next_retransmit_us.store(deadline, Ordering::Release);
                 }
                 arq.send_buf.insert(seg.seq(), seg.clone());
@@ -895,6 +965,11 @@ impl Session {
                 return;
             }
             total_tx += 1;
+        }
+
+        if self.is_packet_close_drain_blocked() && self.is_close_drain_stalled(now_unix_micros()) {
+            self.abort_with_error("packet session close drain stalled").await;
+            return;
         }
 
         // 3. Delayed ACK or Heartbeat.
@@ -970,6 +1045,9 @@ impl Session {
             if tx.close_initiated || tx.closed {
                 return;
             }
+            self.last_close_progress_us
+                .store(now_unix_micros(), Ordering::Release);
+            self.closing.store(true, Ordering::Release);
             tx.close_initiated = true;
             if (self.is_client && !tx.open_sent)
                 || matches!(self.current_state(), SessionState::Init | SessionState::Closed)
@@ -1042,6 +1120,7 @@ impl Session {
         if self.current_state() == SessionState::Closed {
             return;
         }
+        self.closing.store(true, Ordering::Release);
         self.forward_state_to(SessionState::Closed);
         {
             let mut tx = self.tx_app.lock();
@@ -1064,6 +1143,197 @@ impl Session {
             }
         }
         self.closed_notify.notify_waiters();
+    }
+
+    fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    fn note_close_progress(&self) {
+        if self.is_closing() {
+            self.last_close_progress_us
+                .store(now_unix_micros(), Ordering::Release);
+        }
+    }
+
+    fn is_close_drain_stalled(&self, now_us: i64) -> bool {
+        self.is_closing()
+            && now_us - self.last_close_progress_us.load(Ordering::Acquire)
+                >= CLOSE_DRAIN_STALL_TIMEOUT_US
+    }
+
+    fn can_send_next_packet_segment(&self, send_buf_len: usize, tx_count: usize) -> bool {
+        let tx = self.tx_app.lock();
+        let Some((_, first)) = tx.send_queue.first_key_value() else {
+            return false;
+        };
+        if first.protocol() == ProtocolType::CloseSessionRequest {
+            send_buf_len == 0
+        } else if self.is_client_packet_opening() && first.protocol().is_data() {
+            false
+        } else {
+            tx_count < self.send_window_size(send_buf_len)
+        }
+    }
+
+    fn is_packet_close_drain_blocked(&self) -> bool {
+        if self.transport != TransportProtocol::Packet
+            || !self.is_closing()
+            || self.close_request_sent.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let send_buf_len = self.arq.lock().send_buf.len();
+        if send_buf_len != 0 {
+            return false;
+        }
+        let queue_nonempty = !self.tx_app.lock().send_queue.is_empty();
+        queue_nonempty && !self.can_send_next_packet_segment(send_buf_len, 0)
+    }
+
+    pub fn is_remote_close_pending(&self) -> bool {
+        RemoteCloseState::from_u8(self.remote_close_state.load(Ordering::Acquire))
+            == RemoteCloseState::Pending
+    }
+
+    fn is_remote_close_done(&self) -> bool {
+        RemoteCloseState::from_u8(self.remote_close_state.load(Ordering::Acquire))
+            == RemoteCloseState::Done
+    }
+
+    fn remote_close_grace_period_us(&self) -> i64 {
+        if self.rtt_stats.smoothed_rtt().is_zero() {
+            return DEFAULT_REMOTE_CLOSE_GRACE_PERIOD_US;
+        }
+        let two_rto_us = (self.rtt_stats.rto().as_micros() as i64).saturating_mul(2);
+        two_rto_us.clamp(
+            MIN_REMOTE_CLOSE_GRACE_PERIOD_US,
+            MAX_REMOTE_CLOSE_GRACE_PERIOD_US,
+        )
+    }
+
+    fn extend_remote_close_deadline(&self) {
+        self.remote_close_deadline_us.store(
+            now_unix_micros() + self.remote_close_grace_period_us(),
+            Ordering::Release,
+        );
+    }
+
+    fn remote_close_grace_expired(&self) -> bool {
+        self.is_remote_close_pending()
+            && self.rx_app.lock().recv_queue.len() < SEGMENT_TREE_CAPACITY
+            && now_unix_micros() >= self.remote_close_deadline_us.load(Ordering::Acquire)
+    }
+
+    fn remote_close_target_seq(&self, candidate_seq: u32) -> u32 {
+        let mut target = candidate_seq;
+        if RemoteCloseState::from_u8(self.remote_close_state.load(Ordering::Acquire))
+            != RemoteCloseState::None
+        {
+            target = target.max(self.remote_close_seq.load(Ordering::Acquire));
+        }
+        if let Some((&max_buf_seq, _)) = self.arq.lock().recv_buf.last_key_value()
+            && max_buf_seq < u32::MAX
+        {
+            target = target.max(max_buf_seq + 1);
+        }
+        target
+    }
+
+    async fn on_packet_close_request(&self, ss: &SessionStruct) {
+        let state = RemoteCloseState::from_u8(self.remote_close_state.load(Ordering::Acquire));
+        if state == RemoteCloseState::Done {
+            return;
+        }
+        if self.rx_app.lock().recv_queue.len() < SEGMENT_TREE_CAPACITY {
+            self.move_recv_buf_to_recv_queue();
+        }
+        let next_recv = self.next_recv.load(Ordering::Acquire);
+        let target_seq = self.remote_close_target_seq(ss.seq);
+        let status = if state != RemoteCloseState::None
+            && ss.status_code != StatusCode::QuotaExhausted as u8
+        {
+            self.remote_close_status.load(Ordering::Acquire)
+        } else {
+            ss.status_code
+        };
+        if target_seq <= next_recv || status == StatusCode::QuotaExhausted as u8 {
+            self.remote_close_seq.store(target_seq, Ordering::Release);
+            self.remote_close_status.store(status, Ordering::Release);
+            self.finish_remote_close(false).await;
+            return;
+        }
+
+        // Publish seq, status, and deadline before Pending so output loop never sees zero deadline.
+        if state == RemoteCloseState::None {
+            self.remote_close_seq.store(target_seq, Ordering::Release);
+            self.remote_close_status.store(status, Ordering::Release);
+            self.extend_remote_close_deadline();
+            if self
+                .remote_close_state
+                .compare_exchange(
+                    RemoteCloseState::None as u8,
+                    RemoteCloseState::Pending as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return;
+            }
+        } else {
+            self.remote_close_seq.fetch_max(target_seq, Ordering::AcqRel);
+            if self.is_remote_close_done() {
+                return;
+            }
+        }
+        if ss.seq > next_recv {
+            self.request_packet_ack();
+        }
+        self.output_notify.notify_waiters();
+    }
+
+    async fn advance_remote_close_on_data(&self, seg_seq: u32, prev_next_recv: u32) -> bool {
+        if !self.is_remote_close_pending() {
+            return false;
+        }
+        let mut target_seq =
+            self.remote_close_target_seq(self.remote_close_seq.load(Ordering::Acquire));
+        if seg_seq < u32::MAX {
+            target_seq = target_seq.max(seg_seq + 1);
+        }
+        self.remote_close_seq.fetch_max(target_seq, Ordering::AcqRel);
+        let cur_next_recv = self.next_recv.load(Ordering::Acquire);
+        if cur_next_recv >= target_seq {
+            self.finish_remote_close(false).await;
+            return true;
+        }
+        if cur_next_recv > prev_next_recv && self.is_remote_close_pending() {
+            self.extend_remote_close_deadline();
+            self.output_notify.notify_waiters();
+        }
+        false
+    }
+
+    async fn finish_remote_close(&self, truncated: bool) {
+        if RemoteCloseState::from_u8(
+            self.remote_close_state
+                .swap(RemoteCloseState::Done as u8, Ordering::AcqRel),
+        ) == RemoteCloseState::Done
+        {
+            return;
+        }
+        if truncated {
+            let mut rx = self.rx_app.lock();
+            if rx.err.is_none() {
+                rx.err = Some("remote closed packet session before missing segments arrived".into());
+            }
+            if let Some(w) = rx.waker.take() {
+                w.wake();
+            }
+        }
+        self.send_close_session_response().await;
+        self.finalize_close();
     }
 }
 
