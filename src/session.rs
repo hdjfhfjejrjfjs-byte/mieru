@@ -1095,6 +1095,9 @@ impl Session {
     }
 
     pub async fn abort_with_error(&self, reason: &str) {
+        if self.is_closed() {
+            return;
+        }
         {
             let mut rx = self.rx_app.lock();
             if rx.err.is_none() && !rx.eof {
