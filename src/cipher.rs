@@ -109,6 +109,15 @@ pub fn increase_nonce_be(nonce: &mut [u8; DEFAULT_NONCE_SIZE]) {
     }
 }
 
+pub fn decrease_nonce_be(nonce: &mut [u8; DEFAULT_NONCE_SIZE]) {
+    for i in (0..DEFAULT_NONCE_SIZE).rev() {
+        nonce[i] = nonce[i].wrapping_sub(1);
+        if nonce[i] != 0xff {
+            break;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BlockContext {
     pub user_name: String,
@@ -202,7 +211,9 @@ impl BlockCipher {
     /// Sets the `NoncePattern` associated with the cipher block.
     /// The caller needs to make sure the `NoncePattern` is valid.
     pub fn set_nonce_pattern(&self, pattern: Option<NoncePattern>) {
-        self.state.lock().nonce_pattern = pattern;
+        let mut g = self.state.lock();
+        g.nonce_pattern = pattern;
+        g.nonce_pattern_applied = false;
     }
 
     pub fn set_implicit_nonce_mode(&self, enable: bool) {
@@ -224,7 +235,7 @@ impl BlockCipher {
                 implicit_nonce: g.implicit_nonce,
                 ctx: g.ctx.clone(),
                 nonce_pattern: g.nonce_pattern.clone(),
-                nonce_pattern_applied: false,
+                nonce_pattern_applied: g.nonce_pattern_applied,
             }),
         })
     }
@@ -297,15 +308,24 @@ impl BlockCipher {
             .map_err(|_| MieruError::Crypto("XChaCha20-Poly1305 seal failed".into()))
     }
 
+    /// Decrypts `ciphertext`. In implicit nonce mode, failed calls leave the stored
+    /// implicit nonce unchanged (`pkg/cipher` `4ebaaae` parity).
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, MieruError> {
         let mut g = self.state.lock();
         if g.enable_implicit_nonce {
             if let Some(cur) = &mut g.implicit_nonce {
                 increase_nonce_be(cur);
                 let nonce = *cur;
-                self.aead
+                match self
+                    .aead
                     .decrypt(XNonce::from_slice(&nonce), ciphertext)
-                    .map_err(|_| MieruError::Crypto("XChaCha20-Poly1305 open failed".into()))
+                {
+                    Ok(pt) => Ok(pt),
+                    Err(_) => {
+                        decrease_nonce_be(cur);
+                        Err(MieruError::Crypto("XChaCha20-Poly1305 open failed".into()))
+                    }
+                }
             } else {
                 if ciphertext.len() < DEFAULT_NONCE_SIZE + DEFAULT_OVERHEAD {
                     return Err(MieruError::Crypto("ciphertext shorter than nonce+tag".into()));
@@ -568,5 +588,81 @@ mod tests {
             .decrypt_with_nonce(&[0u8; DEFAULT_NONCE_SIZE], &[0u8; 32])
             .expect_err("implicit-nonce cipher must reject decrypt_with_nonce");
         assert!(err.to_string().contains("decrypt_with_nonce"));
+    }
+
+    #[test]
+    fn decrease_nonce_be_handles_borrow_and_underflow() {
+        let mut a = [0u8; DEFAULT_NONCE_SIZE];
+        a[DEFAULT_NONCE_SIZE - 2] = 0x89;
+        a[DEFAULT_NONCE_SIZE - 1] = 0x65;
+        decrease_nonce_be(&mut a);
+        assert_eq!(a[DEFAULT_NONCE_SIZE - 2..], [0x89, 0x64]);
+
+        let mut b = [0u8; DEFAULT_NONCE_SIZE];
+        b[DEFAULT_NONCE_SIZE - 4] = 0xff;
+        decrease_nonce_be(&mut b);
+        assert_eq!(b[DEFAULT_NONCE_SIZE - 4..], [0xfe, 0xff, 0xff, 0xff]);
+
+        let mut c = [0u8; DEFAULT_NONCE_SIZE];
+        decrease_nonce_be(&mut c);
+        assert_eq!(c, [0xff; DEFAULT_NONCE_SIZE]);
+    }
+
+    #[test]
+    fn decrypt_implicit_mode_failure_preserves_nonce_state() {
+        let send = BlockCipher::new([0x33; DEFAULT_KEY_LEN], false);
+        let recv = send.clone_cipher();
+
+        let msg1 = b"first valid message";
+        let ct1 = send.encrypt(msg1).expect("encrypt first");
+
+        // Corrupting the first ciphertext must not initialize implicit_nonce.
+        let mut bad_ct1 = ct1.clone();
+        *bad_ct1.last_mut().unwrap() ^= 0xff;
+        assert!(recv.decrypt(&bad_ct1).is_err());
+        assert!(recv.state.lock().implicit_nonce.is_none());
+
+        // Valid first ciphertext must still decrypt afterwards.
+        let pt1 = recv.decrypt(&ct1).expect("decrypt first");
+        assert_eq!(pt1, msg1);
+
+        // Set both sides to a rollover boundary to test borrow restoration.
+        let boundary = [0xff; DEFAULT_NONCE_SIZE];
+        send.state.lock().implicit_nonce = Some(boundary);
+        recv.state.lock().implicit_nonce = Some(boundary);
+
+        let msg2 = b"second valid message";
+        let ct2 = send.encrypt(msg2).expect("encrypt second");
+
+        let mut bad_ct2 = ct2.clone();
+        *bad_ct2.last_mut().unwrap() ^= 0xff;
+        assert!(recv.decrypt(&bad_ct2).is_err());
+        assert_eq!(recv.state.lock().implicit_nonce, Some(boundary));
+
+        let pt2 = recv.decrypt(&ct2).expect("decrypt second");
+        assert_eq!(pt2, msg2);
+    }
+
+    #[test]
+    fn clone_preserves_and_set_nonce_pattern_resets_applied_flag() {
+        let cipher = BlockCipher::new([0x11; DEFAULT_KEY_LEN], true);
+        let pattern = NoncePattern {
+            r#type: Some(NonceType::Printable as i32),
+            apply_to_all_udp_packet: Some(false),
+            min_len: Some(4),
+            max_len: Some(4),
+            custom_hex_strings: Vec::new(),
+        };
+        cipher.set_nonce_pattern(Some(pattern.clone()));
+        assert!(!cipher.state.lock().nonce_pattern_applied);
+
+        let _ = cipher.encrypt(b"hello").expect("encrypt");
+        assert!(cipher.state.lock().nonce_pattern_applied);
+
+        let cloned = cipher.clone_cipher();
+        assert!(cloned.state.lock().nonce_pattern_applied);
+
+        cloned.set_nonce_pattern(Some(pattern));
+        assert!(!cloned.state.lock().nonce_pattern_applied);
     }
 }
